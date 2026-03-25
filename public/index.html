@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Python Editor</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { background: #1e1e1e; color: #ccc; font-family: -apple-system, BlinkMacSystemFont, sans-serif; height: 100vh; display: flex; flex-direction: column; }
+    #toolbar { display: flex; align-items: center; gap: 12px; padding: 6px 16px; background: #252526; border-bottom: 1px solid #3c3c3c; font-size: 13px; flex-shrink: 0; }
+    #toolbar button { background: #3c3c3c; color: #ccc; border: none; padding: 2px 8px; border-radius: 3px; cursor: pointer; font-size: 13px; }
+    #toolbar button:hover { background: #505050; }
+    #toolbar button:disabled { opacity: 0.3; cursor: default; }
+    #filename { color: #e0e0e0; font-weight: 600; }
+    #readonly-badge { color: #888; font-size: 11px; display: none; }
+    .spacer { flex: 1; }
+    #status { color: #4ec9b0; font-size: 12px; }
+    #diagnostics { color: #888; font-size: 12px; }
+    #editor { flex: 1; }
+  </style>
+</head>
+<body>
+  <div id="toolbar">
+    <button id="btn-back" disabled>&#8592;</button>
+    <button id="btn-forward" disabled>&#8594;</button>
+    <span id="filename">main.py</span>
+    <span id="readonly-badge">(read-only)</span>
+    <span class="spacer"></span>
+    <span id="diagnostics"></span>
+    <span id="status">Ready</span>
+  </div>
+  <div id="editor"></div>
+
+  <script src="https://cdn.jsdelivr.net/npm/monaco-editor@0.52.2/min/vs/loader.js"></script>
+  <script>
+    const API = 'http://localhost:8000';
+
+    require.config({ paths: { vs: 'https://cdn.jsdelivr.net/npm/monaco-editor@0.52.2/min/vs' } });
+
+    require(['vs/editor/editor.main'], async function () {
+
+      // ── UI ──────────────────────────────────────────────────
+      const $filename = document.getElementById('filename');
+      const $diagnostics = document.getElementById('diagnostics');
+      const $readonlyBadge = document.getElementById('readonly-badge');
+      const $btnBack = document.getElementById('btn-back');
+      const $btnForward = document.getElementById('btn-forward');
+
+      // ── Navigation ─────────────────────────────────────────
+      const navHistory = [];
+      let historyIdx = -1;
+      let mainDocUri = 'file:///main.py';
+      let currentUri = mainDocUri;
+
+      function pushNav(uri, line) {
+        navHistory.splice(historyIdx + 1);
+        navHistory.push({ uri, line });
+        historyIdx = navHistory.length - 1;
+        $btnBack.disabled = historyIdx <= 0;
+        $btnForward.disabled = true;
+      }
+
+      function findModel(uri) {
+        return monaco.editor.getModels().find(m => m._uri === uri);
+      }
+
+      function switchTo(uri, line) {
+        const model = findModel(uri);
+        if (!model) return;
+        editor.setModel(model);
+        const isReadOnly = uri !== mainDocUri;
+        editor.updateOptions({ readOnly: isReadOnly });
+        $readonlyBadge.style.display = isReadOnly ? 'inline' : 'none';
+        currentUri = uri;
+        const parts = uri.split('/');
+        $filename.textContent = parts.slice(-2).join('/');
+        if (line) {
+          editor.revealLineInCenter(line);
+          editor.setPosition({ lineNumber: line, column: 1 });
+        }
+      }
+
+      $btnBack.onclick = () => {
+        if (historyIdx <= 0) return;
+        historyIdx--;
+        const e = navHistory[historyIdx];
+        switchTo(e.uri, e.line);
+        $btnBack.disabled = historyIdx <= 0;
+        $btnForward.disabled = false;
+      };
+      $btnForward.onclick = () => {
+        if (historyIdx >= navHistory.length - 1) return;
+        historyIdx++;
+        const e = navHistory[historyIdx];
+        switchTo(e.uri, e.line);
+        $btnBack.disabled = historyIdx <= 0;
+        $btnForward.disabled = historyIdx >= navHistory.length - 1;
+      };
+
+      // ── Load file ──────────────────────────────────────────
+      const mainContent = await fetch(`${API}/api/files/main.py`).then(r => r.text());
+
+      const editor = monaco.editor.create(document.getElementById('editor'), {
+        value: mainContent,
+        language: 'python',
+        theme: 'vs-dark',
+        automaticLayout: true,
+        minimap: { enabled: false },
+        fontSize: 14,
+        scrollBeyondLastLine: false,
+      });
+      editor.getModel()._uri = mainDocUri;
+      pushNav(mainDocUri, 1);
+
+      // ── Helper ─────────────────────────────────────────────
+      async function jediRequest(endpoint, model, position) {
+        const source = model.getValue();
+        const res = await fetch(`${API}${endpoint}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            source,
+            line: position.lineNumber,
+            column: position.column - 1,  // Jedi uses 0-based columns
+            path: 'main.py',
+          }),
+        });
+        return res.json();
+      }
+
+      // ── Completion ─────────────────────────────────────────
+      const kindMap = {
+        module: monaco.languages.CompletionItemKind.Module,
+        class: monaco.languages.CompletionItemKind.Class,
+        function: monaco.languages.CompletionItemKind.Function,
+        instance: monaco.languages.CompletionItemKind.Variable,
+        param: monaco.languages.CompletionItemKind.Variable,
+        keyword: monaco.languages.CompletionItemKind.Keyword,
+        property: monaco.languages.CompletionItemKind.Property,
+        statement: monaco.languages.CompletionItemKind.Variable,
+        path: monaco.languages.CompletionItemKind.File,
+      };
+
+      monaco.languages.registerCompletionItemProvider('python', {
+        triggerCharacters: ['.', '/', '"', "'"],
+        provideCompletionItems: async (model, position) => {
+          try {
+            const items = await jediRequest('/api/complete', model, position);
+            const word = model.getWordUntilPosition(position);
+            const range = new monaco.Range(
+              position.lineNumber, word.startColumn,
+              position.lineNumber, word.endColumn,
+            );
+            return {
+              suggestions: items.map(item => ({
+                label: item.name,
+                kind: kindMap[item.type] || monaco.languages.CompletionItemKind.Text,
+                insertText: item.name,
+                range,
+                detail: item.description,
+                documentation: item.module_name ? `from ${item.module_name}` : undefined,
+                sortText: item.name,
+              })),
+            };
+          } catch { return { suggestions: [] }; }
+        },
+      });
+
+      // ── Hover ──────────────────────────────────────────────
+      monaco.languages.registerHoverProvider('python', {
+        provideHover: async (model, position) => {
+          try {
+            const info = await jediRequest('/api/hover', model, position);
+            if (!info) return null;
+            const parts = [];
+            if (info.description) parts.push('```python\n' + info.description + '\n```');
+            if (info.signatures?.length) parts.push('```python\n' + info.signatures[0] + '\n```');
+            if (info.docstring) parts.push(info.docstring);
+            if (!parts.length) return null;
+            const word = model.getWordAtPosition(position);
+            return {
+              contents: [{ value: parts.join('\n\n---\n\n') }],
+              range: word ? new monaco.Range(
+                position.lineNumber, word.startColumn,
+                position.lineNumber, word.endColumn,
+              ) : undefined,
+            };
+          } catch { return null; }
+        },
+      });
+
+      // ── Signature Help ─────────────────────────────────────
+      monaco.languages.registerSignatureHelpProvider('python', {
+        signatureHelpTriggerCharacters: ['(', ','],
+        provideSignatureHelp: async (model, position) => {
+          try {
+            const sigs = await jediRequest('/api/signature', model, position);
+            if (!sigs?.length) return null;
+            return {
+              value: {
+                signatures: sigs.map(s => ({
+                  label: s.label,
+                  parameters: s.params.map(p => ({
+                    label: p.name,
+                    documentation: p.description,
+                  })),
+                })),
+                activeSignature: 0,
+                activeParameter: sigs[0].index ?? 0,
+              },
+              dispose: () => {},
+            };
+          } catch { return null; }
+        },
+      });
+
+      // ── Go-to-definition ───────────────────────────────────
+      monaco.languages.registerDefinitionProvider('python', {
+        provideDefinition: async (model, position) => {
+          try {
+            const defs = await jediRequest('/api/definition', model, position);
+            if (!defs?.length) return null;
+            const results = [];
+            for (const d of defs) {
+              if (!d.module_path || !d.line) continue;
+              const uri = 'file://' + d.module_path;
+              let targetModel = findModel(uri);
+              if (!targetModel) {
+                const res = await fetch(`${API}/api/read-file?path=${encodeURIComponent(d.module_path)}`);
+                if (!res.ok) continue;
+                const content = await res.text();
+                const monacoUri = monaco.Uri.parse(uri);
+                targetModel = monaco.editor.createModel(content, 'python', monacoUri);
+                targetModel._uri = uri;
+              }
+              results.push({
+                uri: monaco.Uri.parse(uri),
+                range: new monaco.Range(d.line, d.column + 1, d.line, d.column + 1),
+              });
+            }
+            return results;
+          } catch { return null; }
+        },
+      });
+
+      // Navigate on model change
+      editor.onDidChangeModel(() => {
+        const model = editor.getModel();
+        if (!model?._uri) return;
+        const isReadOnly = model._uri !== mainDocUri;
+        editor.updateOptions({ readOnly: isReadOnly });
+        $readonlyBadge.style.display = isReadOnly ? 'inline' : 'none';
+        currentUri = model._uri;
+        const parts = model._uri.split('/');
+        $filename.textContent = parts.slice(-2).join('/');
+        pushNav(model._uri, editor.getPosition()?.lineNumber || 1);
+      });
+
+      // Keyboard shortcuts
+      editor.addAction({ id: 'nav-back', label: 'Go Back', keybindings: [monaco.KeyMod.Alt | monaco.KeyCode.LeftArrow], run: () => $btnBack.click() });
+      editor.addAction({ id: 'nav-forward', label: 'Go Forward', keybindings: [monaco.KeyMod.Alt | monaco.KeyCode.RightArrow], run: () => $btnForward.click() });
+
+      // ── Diagnostics (periodic) ─────────────────────────────
+      let diagTimer;
+      async function runDiagnostics() {
+        const model = editor.getModel();
+        if (model._uri !== mainDocUri) return;
+        try {
+          const errors = await jediRequest('/api/diagnostics', model, { lineNumber: 1, column: 1 });
+          const markers = errors.map(e => ({
+            severity: monaco.MarkerSeverity.Error,
+            startLineNumber: e.line,
+            startColumn: e.column,
+            endLineNumber: e.end_line || e.line,
+            endColumn: e.end_column || e.column + 1,
+            message: e.message,
+            source: 'jedi',
+          }));
+          monaco.editor.setModelMarkers(model, 'jedi', markers);
+          const count = markers.length;
+          $diagnostics.textContent = count ? `Errors: ${count}` : '';
+        } catch {}
+      }
+
+      editor.onDidChangeModelContent(() => {
+        clearTimeout(diagTimer);
+        diagTimer = setTimeout(runDiagnostics, 500);
+      });
+      runDiagnostics();
+    });
+  </script>
+</body>
+</html>
