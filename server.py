@@ -159,6 +159,38 @@ def _list_modules(client_id: str):
     return modules
 
 
+def _list_venv_packages():
+    """공용 .venv에 설치된 pip 패키지 목록."""
+    import importlib.metadata
+
+    # Jedi가 사용하는 환경의 패키지 조회
+    # 시스템/인프라 패키지는 제외
+    SYSTEM_PKGS = {
+        "pip", "setuptools", "wheel", "jedi", "parso",
+        "fastapi", "uvicorn", "starlette", "pydantic",
+        "pydantic-core", "annotated-types", "typing-extensions",
+        "typing-inspection", "annotated-doc", "anyio", "click",
+        "h11", "httptools", "idna", "sniffio", "uvloop",
+        "watchfiles", "websockets", "python-dotenv", "pyyaml",
+        "python-multipart", "multipart",
+        "pydantic_core", "typing_extensions", "typing_inspection",
+        "blinker", "itsdangerous", "jinja2", "markupsafe", "werkzeug",
+        "six", "python-dateutil", "pytz", "tzdata",
+        "certifi", "charset-normalizer", "urllib3",
+    }
+    packages = []
+    for dist in importlib.metadata.distributions():
+        name = dist.metadata["Name"]
+        if name.lower() in SYSTEM_PKGS:
+            continue
+        packages.append({
+            "name": name,
+            "version": dist.version,
+            "source": "venv",
+        })
+    return sorted(packages, key=lambda p: p["name"].lower())
+
+
 # ── FastAPI app ──────────────────────────────────────────────────
 
 pool: ProcessPoolExecutor
@@ -241,8 +273,10 @@ async def diagnostics(req: CodeRequest):
 
 @app.get("/api/modules/{client_id}")
 async def list_modules(client_id: str):
-    """클라이언트 workspace의 .py 모듈 목록."""
-    return await _run(_list_modules, client_id)
+    """클라이언트 workspace의 .py 모듈 + 공용 .venv 패키지 목록."""
+    uploaded = await _run(_list_modules, client_id)
+    venv_pkgs = await _run(_list_venv_packages)
+    return {"uploaded": uploaded, "venv_packages": venv_pkgs}
 
 
 @app.post("/api/modules/{client_id}/upload")

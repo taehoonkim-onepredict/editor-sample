@@ -4,12 +4,17 @@ import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
-interface Module {
-  name: string;        // 파일명 (e.g. "utils.py" or "mypackage")
-  module_name: string; // import 이름 (e.g. "utils" or "mypackage")
+interface UploadedModule {
+  name: string;
+  module_name: string;
   size: number;
   is_package?: boolean;
-  file_count?: number;
+}
+
+interface VenvPackage {
+  name: string;
+  version: string;
+  source: "venv";
 }
 
 interface LibraryCellProps {
@@ -17,9 +22,21 @@ interface LibraryCellProps {
   editorSource: string;
 }
 
-/**
- * 소스코드에서 import된 모듈 이름을 추출합니다.
- */
+// pip 패키지명 → import 이름 매핑
+const IMPORT_NAME_MAP: Record<string, string> = {
+  pillow: "pil",
+  "scikit-learn": "sklearn",
+  "python-dateutil": "dateutil",
+  pyyaml: "yaml",
+  beautifulsoup4: "bs4",
+  "opencv-python": "cv2",
+};
+
+function pkgToImportName(name: string): string {
+  const lower = name.toLowerCase();
+  return IMPORT_NAME_MAP[lower] || lower.replace(/-/g, "_");
+}
+
 function parseImports(source: string): Set<string> {
   const imports = new Set<string>();
   for (const line of source.split("\n")) {
@@ -31,8 +48,7 @@ function parseImports(source: string): Set<string> {
     }
     const importMatch = trimmed.match(/^import\s+(.+)/);
     if (importMatch) {
-      const parts = importMatch[1].split(",");
-      for (const part of parts) {
+      for (const part of importMatch[1].split(",")) {
         const name = part.trim().split(/\s+/)[0].split(".")[0];
         if (name) imports.add(name.toLowerCase());
       }
@@ -41,8 +57,17 @@ function parseImports(source: string): Set<string> {
   return imports;
 }
 
+// 통합 아이템 타입
+interface LibItem {
+  name: string;          // 표시 이름
+  importName: string;    // import 시 사용하는 이름
+  source: "uploaded" | "venv";
+  detail?: string;       // 버전 등 부가 정보
+}
+
 export default function LibraryCell({ clientId, editorSource }: LibraryCellProps) {
-  const [modules, setModules] = useState<Module[]>([]);
+  const [uploadedModules, setUploadedModules] = useState<UploadedModule[]>([]);
+  const [venvPackages, setVenvPackages] = useState<VenvPackage[]>([]);
   const [uploading, setUploading] = useState(false);
   const [deleting, setDeleting] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -51,8 +76,9 @@ export default function LibraryCell({ clientId, editorSource }: LibraryCellProps
   const fetchModules = useCallback(async () => {
     try {
       const res = await fetch(`${API}/api/modules/${clientId}`);
-      const data: Module[] = await res.json();
-      setModules(data);
+      const data = await res.json();
+      setUploadedModules(data.uploaded || []);
+      setVenvPackages(data.venv_packages || []);
     } catch {
       setError("Failed to load modules");
     }
@@ -64,21 +90,41 @@ export default function LibraryCell({ clientId, editorSource }: LibraryCellProps
 
   const importedModules = useMemo(() => parseImports(editorSource), [editorSource]);
 
-  // 모듈을 imported / installed-not-imported 로 분류
+  // 업로드 모듈 + venv 패키지를 통합 리스트로
+  const allItems: LibItem[] = useMemo(() => {
+    const items: LibItem[] = [];
+    for (const m of uploadedModules) {
+      items.push({
+        name: m.module_name,
+        importName: m.module_name.toLowerCase(),
+        source: "uploaded",
+        detail: m.is_package ? "package" : ".py",
+      });
+    }
+    for (const p of venvPackages) {
+      items.push({
+        name: p.name,
+        importName: pkgToImportName(p.name),
+        source: "venv",
+        detail: p.version,
+      });
+    }
+    return items;
+  }, [uploadedModules, venvPackages]);
+
   const importedList = useMemo(
-    () => modules.filter((m) => importedModules.has(m.module_name.toLowerCase())),
-    [modules, importedModules]
+    () => allItems.filter((item) => importedModules.has(item.importName)),
+    [allItems, importedModules]
   );
   const installedList = useMemo(
-    () => modules.filter((m) => !importedModules.has(m.module_name.toLowerCase())),
-    [modules, importedModules]
+    () => allItems.filter((item) => !importedModules.has(item.importName)),
+    [allItems, importedModules]
   );
 
   async function handleUpload(files: FileList | null) {
     if (!files || files.length === 0) return;
     setUploading(true);
     setError(null);
-
     try {
       for (const file of Array.from(files)) {
         if (!file.name.endsWith(".py")) {
@@ -126,39 +172,45 @@ export default function LibraryCell({ clientId, editorSource }: LibraryCellProps
 
   return (
     <div style={styles.container}>
-      {/* Installed & Imported Libraries */}
+      {/* Installed & Imported */}
       <div style={styles.section}>
         <div style={styles.sectionLabel}>Installed & Imported Libraries</div>
         <div style={styles.chipRow}>
-          {modules.length === 0 && (
-            <span style={styles.emptyText}>No modules uploaded</span>
+          {allItems.length === 0 && (
+            <span style={styles.emptyText}>No modules</span>
           )}
-          {importedList.map((m) => (
+          {importedList.map((item) => (
             <button
-              key={m.module_name}
-              onClick={() => handleDelete(m.module_name)}
-              disabled={deleting === m.module_name}
+              key={`${item.source}-${item.name}`}
+              onClick={item.source === "uploaded" ? () => handleDelete(item.name) : undefined}
+              disabled={deleting === item.name}
               style={styles.importedChip}
-              title={`${m.name} (imported, click to remove)`}
+              title={`${item.name} (${item.detail || item.source})${item.source === "uploaded" ? " — click to remove" : ""}`}
             >
-              {deleting === m.module_name ? "…" : "✓"} {m.module_name}
+              {deleting === item.name ? "…" : "✓"} {item.name}
+              {item.source === "venv" && (
+                <span style={styles.venvBadge}>pip</span>
+              )}
             </button>
           ))}
-          {installedList.map((m) => (
+          {installedList.map((item) => (
             <button
-              key={m.module_name}
-              onClick={() => handleDelete(m.module_name)}
-              disabled={deleting === m.module_name}
+              key={`${item.source}-${item.name}`}
+              onClick={item.source === "uploaded" ? () => handleDelete(item.name) : undefined}
+              disabled={deleting === item.name}
               style={styles.installedChip}
-              title={`${m.name} (not imported, click to remove)`}
+              title={`${item.name} (${item.detail || item.source})${item.source === "uploaded" ? " — click to remove" : ""}`}
             >
-              {deleting === m.module_name ? "…" : "○"} {m.module_name}
+              {deleting === item.name ? "…" : "○"} {item.name}
+              {item.source === "venv" && (
+                <span style={styles.venvBadge}>pip</span>
+              )}
             </button>
           ))}
         </div>
       </div>
 
-      {/* Upload */}
+      {/* Add Modules */}
       <div style={styles.section}>
         <div style={styles.sectionLabel}>Add Modules</div>
         <div style={styles.chipRow}>
@@ -193,9 +245,7 @@ const styles: Record<string, React.CSSProperties> = {
     fontSize: 13,
     flexShrink: 0,
   },
-  section: {
-    marginBottom: 8,
-  },
+  section: { marginBottom: 8 },
   sectionLabel: {
     color: "#888",
     fontSize: 11,
@@ -217,6 +267,9 @@ const styles: Record<string, React.CSSProperties> = {
     padding: "3px 12px",
     fontSize: 12,
     cursor: "pointer",
+    display: "inline-flex",
+    alignItems: "center",
+    gap: 4,
   },
   installedChip: {
     background: "#2d2d2d",
@@ -226,6 +279,17 @@ const styles: Record<string, React.CSSProperties> = {
     padding: "3px 12px",
     fontSize: 12,
     cursor: "pointer",
+    display: "inline-flex",
+    alignItems: "center",
+    gap: 4,
+  },
+  venvBadge: {
+    background: "#3c3c3c",
+    color: "#888",
+    borderRadius: 4,
+    padding: "0 4px",
+    fontSize: 9,
+    marginLeft: 2,
   },
   addBtn: {
     background: "#3c3c3c",
