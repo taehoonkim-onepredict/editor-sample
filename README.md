@@ -32,19 +32,20 @@
 ```
 editor/
 ├── server.py          # FastAPI + Jedi (ProcessPoolExecutor)
-├── .venv/             # 기본 가상환경 (default client)
-├── venvs/             # 클라이언트별 가상환경
+├── .venv/             # 공용 가상환경 (pip 패키지: numpy 등)
+├── workspaces/        # 클라이언트별 작업 공간
 │   ├── user-A/        #   client_id="user-A"
-│   └── user-B/        #   client_id="user-B"
+│   │   ├── mylib.py   #     업로드된 .py 모듈
+│   │   └── utils.py
+│   └── user-B/
+│       └── helper.py
 ├── main.py            # 샘플 Python 파일
 ├── frontend/          # Next.js React 프론트엔드
 │   └── app/
 │       ├── page.tsx
 │       └── components/
 │           ├── PythonEditor.tsx  # Monaco Editor + Jedi 연동
-│           └── LibraryCell.tsx   # 패키지 관리 UI
-├── public/            # 순수 HTML 버전 (standalone)
-│   └── index.html
+│           └── LibraryCell.tsx   # 모듈 관리 UI
 └── README.md
 ```
 
@@ -111,9 +112,9 @@ interface CodeRequest {
 }
 ```
 
-`client_id`를 통해 클라이언트별로 독립된 `.venv`를 사용합니다:
-- `"default"` → `/.venv` (기본 가상환경)
-- `"user-A"` → `/venvs/user-A/` (클라이언트 전용 가상환경)
+`client_id`를 통해 클라이언트별 독립된 workspace를 사용합니다:
+- 각 클라이언트의 `.py` 모듈은 `/workspaces/{client_id}/`에 저장
+- pip 패키지(numpy 등)는 공용 `.venv`를 공유
 
 ### 좌표 변환 (중요)
 
@@ -449,45 +450,38 @@ interface JediDiagnostic {
 
 Diagnostics만 프론트엔드에서 직접 타이머를 걸어 호출합니다. 나머지는 Monaco Provider를 등록하면 Monaco가 적절한 시점에 자동으로 호출합니다.
 
-### Library Cell (패키지 관리 UI)
+### Library Cell (모듈 관리 UI)
 
-`LibraryCell` 컴포넌트는 에디터 소스코드를 실시간 파싱하여 패키지를 3가지로 분류합니다:
+`LibraryCell` 컴포넌트는 업로드된 `.py` 모듈을 관리하고, 에디터 소스코드를 실시간 파싱하여 import 상태를 표시합니다:
 
 ```
-┌─────────────────────────────────────────────────────────┐
-│ INSTALLED & IMPORTED LIBRARIES                          │
-│ [✓ numpy] [✓ pandas]    ← 설치됨 + 소스에서 import 중   │
-│ [○ flask]               ← 설치됨 + import 안 됨 (회색)  │
-│                                                         │
-│ AVAILABLE EXTENSIONS                                    │
-│ [+ requests] [+ scipy] [+ sqlalchemy] [+]  ← 미설치    │
-└─────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────┐
+│ INSTALLED & IMPORTED LIBRARIES                       │
+│ [✓ mylib] [✓ utils]  ← 업로드됨 + 소스에서 import 중 │
+│ [○ helper]            ← 업로드됨 + import 안 됨 (회색)│
+│                                                      │
+│ ADD MODULES                                          │
+│ [+ Upload .py]        ← .py 파일 업로드 버튼          │
+└──────────────────────────────────────────────────────┘
 ```
 
 | 상태 | 표시 | 조건 |
 |---|---|---|
-| `✓ numpy` (초록) | Imported | 설치됨 + 소스에 `import numpy` 존재 |
-| `○ flask` (회색) | Installed | 설치됨 + 소스에 import 없음 |
-| `+ scipy` | Available | 미설치 |
+| `✓ mylib` (초록) | Imported | workspace에 존재 + 소스에 `import mylib` 존재 |
+| `○ helper` (회색) | Installed | workspace에 존재 + 소스에 import 없음 |
 
-**import 파싱 지원 패턴:**
-```python
-import numpy                   # → numpy
-import numpy as np             # → numpy
-from numpy import array        # → numpy
-from numpy.linalg import norm  # → numpy
-import os, sys, json           # → os, sys, json
-```
+**흐름:**
+1. `+ Upload .py` 클릭 → 파일 선택 → 서버에 업로드 → `workspaces/{client_id}/mylib.py`에 저장
+2. 에디터에서 `import mylib` 입력 → `mylib.` 입력 시 업로드한 모듈의 함수/클래스 자동완성
+3. `✓ mylib` 클릭 → 모듈 삭제
 
 **사용법:**
 ```tsx
 <LibraryCell
-  clientId="user-A"           // 클라이언트별 venv 격리
+  clientId="user-A"           // 클라이언트별 workspace 격리
   editorSource={editorSource} // 에디터 소스코드 (실시간 갱신)
 />
 ```
-
-에디터에서 `import numpy` 줄을 추가/삭제하면 500ms 후 Library Cell이 자동 갱신됩니다.
 
 ### Next.js 주의사항
 
@@ -527,47 +521,52 @@ async def _run(fn, *args):
     return await loop.run_in_executor(pool, partial(fn, *args))
 ```
 
-### 클라이언트별 venv 격리
+### 클라이언트별 workspace 격리
 
 ```python
-# client_id에 따라 venv 경로가 결정됩니다
-def _venv_path(client_id: str) -> str:
-    if client_id == "default":
-        return DEFAULT_VENV       # /.venv
-    return os.path.join(VENVS_DIR, client_id)  # /venvs/{client_id}
+# Jedi가 클라이언트 workspace의 .py 파일을 모듈로 인식합니다
+project = jedi.Project(
+    path=f"/workspaces/{client_id}",   # .py 모듈 검색 경로
+    environment_path="/app/.venv",      # pip 패키지는 공용
+    added_sys_path=[f"/workspaces/{client_id}"],
+)
 ```
 
-- `client_id="default"` → `/.venv` 사용
-- `client_id="user-A"` → `/venvs/user-A/` (없으면 자동 생성)
-- `.venv`에 패키지를 추가/삭제하면 **서버 재시작 없이 즉시 반영**됩니다
+- 클라이언트가 업로드한 `.py` 파일은 `/workspaces/{client_id}/`에 저장
+- `import mylib` → Jedi가 workspace에서 `mylib.py`를 찾아 자동완성 제공
+- pip 패키지(numpy 등)는 모든 클라이언트가 공용 `.venv`를 공유
 
-### Package Management API
+### Module Management API
 
 | 엔드포인트 | 메서드 | 설명 |
 |---|---|---|
-| `/api/packages/{client_id}` | GET | 설치된 패키지 목록 |
-| `/api/packages/install` | POST | 패키지 설치 (venv 자동 생성) |
-| `/api/packages/uninstall` | POST | 패키지 제거 |
+| `/api/modules/{client_id}` | GET | 업로드된 모듈 목록 |
+| `/api/modules/{client_id}/upload` | POST | `.py` 파일 업로드 (multipart) |
+| `/api/modules/{client_id}/upload-package` | POST | 디렉토리 패키지 업로드 (복수 파일) |
+| `/api/modules/{client_id}/{module_name}` | DELETE | 모듈 삭제 |
+| `/api/modules/{client_id}/{module_name}/source` | GET | 모듈 소스코드 읽기 |
 
 ```bash
-# 패키지 목록
-curl http://localhost:8000/api/packages/user-A
+# 모듈 업로드
+curl -X POST http://localhost:8000/api/modules/user-A/upload \
+  -F "file=@mylib.py"
 
-# 패키지 설치 (venv 없으면 자동 생성)
-curl -X POST http://localhost:8000/api/packages/install \
-  -H "Content-Type: application/json" \
-  -d '{"client_id": "user-A", "package": "pandas"}'
+# 모듈 목록
+curl http://localhost:8000/api/modules/user-A
 
-# 패키지 제거
-curl -X POST http://localhost:8000/api/packages/uninstall \
+# 자동완성 테스트 (업로드 후 즉시 동작)
+curl -X POST http://localhost:8000/api/complete \
   -H "Content-Type: application/json" \
-  -d '{"client_id": "user-A", "package": "pandas"}'
+  -d '{"source":"import mylib\nmylib.","line":2,"column":6,"client_id":"user-A"}'
+
+# 모듈 삭제
+curl -X DELETE http://localhost:8000/api/modules/user-A/mylib
 ```
 
 ### K8s 배포
 
 서버는 완전히 stateless (순수 HTTP POST, WebSocket 없음)이므로 replica로 스케일링 가능합니다.
-클라이언트별 venv는 PVC(공유 볼륨)에 저장하면 어떤 Pod에서든 접근 가능합니다.
+클라이언트별 workspace는 PVC(공유 볼륨)에 저장하면 어떤 Pod에서든 접근 가능합니다.
 
 ---
 
@@ -581,6 +580,6 @@ curl -X POST http://localhost:8000/api/packages/uninstall \
 | Signature Help | `(` 입력 | 함수 파라미터 힌트 |
 | Diagnostics | 자동 (입력 후 500ms) | Python 구문 오류 표시 |
 | Navigation | `Alt+←/→` | 파일 간 뒤로/앞으로 이동 |
-| Library Cell | 실시간 | 설치/import 상태에 따라 패키지 분류 표시 |
-| Package Install | `+` 클릭 | 클라이언트별 venv에 패키지 설치 |
-| Package Uninstall | `✓` / `○` 클릭 | 패키지 제거 |
+| Library Cell | 실시간 | 업로드된 모듈의 import 상태 표시 |
+| Module Upload | `+ Upload .py` 클릭 | `.py` 파일을 클라이언트 workspace에 업로드 |
+| Module Delete | `✓` / `○` 클릭 | 모듈 삭제 |
