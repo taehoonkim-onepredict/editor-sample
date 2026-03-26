@@ -32,13 +32,17 @@
 ```
 editor/
 ├── server.py          # FastAPI + Jedi (ProcessPoolExecutor)
-├── .venv/             # Python 가상환경 (분석 대상 패키지)
+├── .venv/             # 기본 가상환경 (default client)
+├── venvs/             # 클라이언트별 가상환경
+│   ├── user-A/        #   client_id="user-A"
+│   └── user-B/        #   client_id="user-B"
 ├── main.py            # 샘플 Python 파일
 ├── frontend/          # Next.js React 프론트엔드
 │   └── app/
 │       ├── page.tsx
 │       └── components/
-│           └── PythonEditor.tsx
+│           ├── PythonEditor.tsx  # Monaco Editor + Jedi 연동
+│           └── LibraryCell.tsx   # 패키지 관리 UI
 ├── public/            # 순수 HTML 버전 (standalone)
 │   └── index.html
 └── README.md
@@ -99,12 +103,17 @@ npm install @monaco-editor/react
 
 ```typescript
 interface CodeRequest {
-  source: string;   // 에디터의 전체 소스코드 (model.getValue())
-  line: number;     // 커서 줄 번호 (1-based)
-  column: number;   // 커서 열 번호 (0-based) ← 주의!
-  path?: string;    // 파일 경로 (기본값: "main.py")
+  source: string;      // 에디터의 전체 소스코드 (model.getValue())
+  line: number;        // 커서 줄 번호 (1-based)
+  column: number;      // 커서 열 번호 (0-based) ← 주의!
+  path?: string;       // 파일 경로 (기본값: "main.py")
+  client_id?: string;  // 클라이언트 식별자 (기본값: "default")
 }
 ```
+
+`client_id`를 통해 클라이언트별로 독립된 `.venv`를 사용합니다:
+- `"default"` → `/.venv` (기본 가상환경)
+- `"user-A"` → `/venvs/user-A/` (클라이언트 전용 가상환경)
 
 ### 좌표 변환 (중요)
 
@@ -440,11 +449,52 @@ interface JediDiagnostic {
 
 Diagnostics만 프론트엔드에서 직접 타이머를 걸어 호출합니다. 나머지는 Monaco Provider를 등록하면 Monaco가 적절한 시점에 자동으로 호출합니다.
 
+### Library Cell (패키지 관리 UI)
+
+`LibraryCell` 컴포넌트는 에디터 소스코드를 실시간 파싱하여 패키지를 3가지로 분류합니다:
+
+```
+┌─────────────────────────────────────────────────────────┐
+│ INSTALLED & IMPORTED LIBRARIES                          │
+│ [✓ numpy] [✓ pandas]    ← 설치됨 + 소스에서 import 중   │
+│ [○ flask]               ← 설치됨 + import 안 됨 (회색)  │
+│                                                         │
+│ AVAILABLE EXTENSIONS                                    │
+│ [+ requests] [+ scipy] [+ sqlalchemy] [+]  ← 미설치    │
+└─────────────────────────────────────────────────────────┘
+```
+
+| 상태 | 표시 | 조건 |
+|---|---|---|
+| `✓ numpy` (초록) | Imported | 설치됨 + 소스에 `import numpy` 존재 |
+| `○ flask` (회색) | Installed | 설치됨 + 소스에 import 없음 |
+| `+ scipy` | Available | 미설치 |
+
+**import 파싱 지원 패턴:**
+```python
+import numpy                   # → numpy
+import numpy as np             # → numpy
+from numpy import array        # → numpy
+from numpy.linalg import norm  # → numpy
+import os, sys, json           # → os, sys, json
+```
+
+**사용법:**
+```tsx
+<LibraryCell
+  clientId="user-A"           // 클라이언트별 venv 격리
+  editorSource={editorSource} // 에디터 소스코드 (실시간 갱신)
+/>
+```
+
+에디터에서 `import numpy` 줄을 추가/삭제하면 500ms 후 Library Cell이 자동 갱신됩니다.
+
 ### Next.js 주의사항
 
 - Monaco Editor는 SSR 불가 → `dynamic(() => import(...), { ssr: false })` 필수
 - `page.tsx`에서 `"use client"` 필수 (`ssr: false`는 Client Component에서만 허용)
 - `NEXT_PUBLIC_API_URL` 환경변수로 백엔드 주소 설정 가능
+- 클라이언트 식별: URL 파라미터 `?client_id=user-A`로 전달
 
 ---
 
@@ -477,16 +527,47 @@ async def _run(fn, *args):
     return await loop.run_in_executor(pool, partial(fn, *args))
 ```
 
-### .venv 패키지 변경
-
-`.venv`에 패키지를 추가/삭제하면 **서버 재시작 없이 즉시 반영**됩니다.
-
-### 다른 .venv 경로 사용
+### 클라이언트별 venv 격리
 
 ```python
-BASE_DIR = "/path/to/your/project"
-VENV_PATH = "/path/to/your/project/.venv"
+# client_id에 따라 venv 경로가 결정됩니다
+def _venv_path(client_id: str) -> str:
+    if client_id == "default":
+        return DEFAULT_VENV       # /.venv
+    return os.path.join(VENVS_DIR, client_id)  # /venvs/{client_id}
 ```
+
+- `client_id="default"` → `/.venv` 사용
+- `client_id="user-A"` → `/venvs/user-A/` (없으면 자동 생성)
+- `.venv`에 패키지를 추가/삭제하면 **서버 재시작 없이 즉시 반영**됩니다
+
+### Package Management API
+
+| 엔드포인트 | 메서드 | 설명 |
+|---|---|---|
+| `/api/packages/{client_id}` | GET | 설치된 패키지 목록 |
+| `/api/packages/install` | POST | 패키지 설치 (venv 자동 생성) |
+| `/api/packages/uninstall` | POST | 패키지 제거 |
+
+```bash
+# 패키지 목록
+curl http://localhost:8000/api/packages/user-A
+
+# 패키지 설치 (venv 없으면 자동 생성)
+curl -X POST http://localhost:8000/api/packages/install \
+  -H "Content-Type: application/json" \
+  -d '{"client_id": "user-A", "package": "pandas"}'
+
+# 패키지 제거
+curl -X POST http://localhost:8000/api/packages/uninstall \
+  -H "Content-Type: application/json" \
+  -d '{"client_id": "user-A", "package": "pandas"}'
+```
+
+### K8s 배포
+
+서버는 완전히 stateless (순수 HTTP POST, WebSocket 없음)이므로 replica로 스케일링 가능합니다.
+클라이언트별 venv는 PVC(공유 볼륨)에 저장하면 어떤 Pod에서든 접근 가능합니다.
 
 ---
 
@@ -500,3 +581,6 @@ VENV_PATH = "/path/to/your/project/.venv"
 | Signature Help | `(` 입력 | 함수 파라미터 힌트 |
 | Diagnostics | 자동 (입력 후 500ms) | Python 구문 오류 표시 |
 | Navigation | `Alt+←/→` | 파일 간 뒤로/앞으로 이동 |
+| Library Cell | 실시간 | 설치/import 상태에 따라 패키지 분류 표시 |
+| Package Install | `+` 클릭 | 클라이언트별 venv에 패키지 설치 |
+| Package Uninstall | `✓` / `○` 클릭 | 패키지 제거 |
